@@ -125,6 +125,19 @@ int FindFishPixelBatch(int n,double latitude,double longitude,UV *uv, int width,
 			return(FALSE); 
    }
 
+	// Factory calibration model (-c), replaces the linear model and the 180 degree turn
+	if (params.usegpmf) {
+		if (!CalibratedFishPixel(n,latitude,longitude,&u,&v))
+			return(FALSE);
+		if (u >= width || v >= height)
+			return(FALSE);
+		index = v * width + u;
+		sprintf(ind,"%d%d",index, n);
+		fuv.index = atoi(ind);
+		*uv = fuv;
+		return(TRUE);
+	}
+
 	// Turn by 180 degrees for the second fisheye
 	if (n == 1) {
 		longitude += M_PI;
@@ -186,26 +199,83 @@ int FindFishPixelBatch(int n,double latitude,double longitude,UV *uv, int width,
 	return(TRUE);
 }
 
+/*
+	Read the cached lookup table or compute it (directory mode)
+	With -c the table depends on the calibration, its signature is part of the file name
+*/
+void PrepareLookupTable(char *prog,int ntable,int width,int height)
+{
+	int i,j,ai,aj,n,nt = 0,itable = 0;
+	double latitude0,longitude0,latitude,longitude,dx,dy;
+	char tablename[256];
+	FILE *fptr;
+
+	if (params.usegpmf)
+		sprintf(tablename,"f_gpmf%08x_%d_%d_%d_%d.data",CalibrationHash(&calmodel),whichtemplate,params.outwidth,params.outheight,params.antialias);
+	else
+		sprintf(tablename,"f_%d_%d_%d_%d.data",whichtemplate,params.outwidth,params.outheight,params.antialias);
+
+	if ((fptr = fopen(tablename,"r")) != NULL) {
+		if (params.debug)
+			fprintf(stderr,"%s() - Reading lookup table\n",prog);
+		if ((nt = fread(lltable,sizeof(LLTABLE),ntable,fptr)) != ntable) {
+			fprintf(stderr,"%s() - Failed to read lookup table \"%s\" (%d != %d)\n",prog,tablename,nt,ntable);
+		}
+		fclose(fptr);
+	}
+
+	dx = params.antialias * params.outwidth;
+	dy = params.antialias * params.outheight;
+
+	if (nt != ntable) {
+		itable = 0;
+
+		for (j=0;j<params.outheight;j++) {
+			latitude0 = PI * j / (double)params.outheight - PID2; // -pi/2 ... pi/2
+			for (i=0;i<params.outwidth;i++) {
+				longitude0 = TWOPI * i / (double)params.outwidth - PI; // -pi ... pi
+				for (ai=0;ai<params.antialias;ai++) {
+					longitude = longitude0 + ai * TWOPI / dx;
+					for (aj=0;aj<params.antialias;aj++) {
+						latitude = latitude0 + aj * M_PI / dy;
+						for (n=0;n<2;n++) {
+							if(FindFishPixelBatch(n,latitude,longitude,&(lltable[itable].uv), width, height)) {
+								itable++;
+							}
+						}
+					} // aj
+				} // ai
+				lltable[itable].uv.index = -1;
+				itable++;
+			} // i
+		} // j
+
+		fptr = fopen(tablename,"w");
+		fwrite(lltable,ntable,sizeof(LLTABLE),fptr);
+		fclose(fptr);
+
+	}
+}
+
 int startDirectoryExtraction(int argc, char **argv, char *front, char *back, char *out, int nstart, int nstop){
 	char fname1[256], fname2[256];
 	int width=0, height=0;
 
-	int i,j,aj,ai,n=0;
+	int i,j,n=0;
 	int index,nantialias[2];
 	int inblendzone = FALSE;
 	char basename[256];
 	BITMAP4 black = {0,0,0,255};
-	double latitude0,longitude0,latitude,longitude; 
+	double longitude0; 
 	double blend = 1;
 	COLOUR rgbsum[2],rgbzero = {0,0,0};
 	int noptiterations = 1; // > 1 for optimisation
-	char fnameout[256],tablename[256];
-	FILE *fptr;
+	char fnameout[256];
 	int ntable = 0;
 	int itable = 0;
 
-	int nframe, nt=0, nn = 0;
-	double dx,dy;
+	int nframe, nn = 0;
+	CALMODEL newcal;
 
 	if(inblendzone != FALSE){
 		inblendzone = FALSE;
@@ -251,17 +321,23 @@ int startDirectoryExtraction(int argc, char **argv, char *front, char *back, cha
    // Create output spherical (equirectangular) image
    spherical = Create_Bitmap(params.outwidth,params.outheight);
 
-   // Read parameter file name
-   if (!ReadParameters(argv[argc-1])) {
+   // Read parameter file name (optional with -c)
+   if ((!params.usegpmf || haveparamfile) && !ReadParameters(argv[argc-1])) {
       fprintf(stderr,"Failed to read parameter file \"%s\"\n",argv[argc-1]);
       exit(-1);
    }
 
+	// Factory calibration of the first pair, re-read for every pair below
+	if (params.usegpmf && !LoadCalibration(fname1,fname2,width,height,&calmodel))
+		exit(-1);
+
 	// Apply defaults and precompute values
 	FisheyeDefaults(&fisheye[0]);
 	FisheyeDefaults(&fisheye[1]);
+	if (!params.usegpmf) {
 	FlipFisheye(fisheye[0]);
 	FlipFisheye(fisheye[1]);
+	}
 
 	// Create output spherical (equirectangular) image
 	spherical = Create_Bitmap(params.outwidth,params.outheight);
@@ -274,53 +350,16 @@ int startDirectoryExtraction(int argc, char **argv, char *front, char *back, cha
 
 
 
-	if (params.debug)
+	if (params.debug) {
 		DumpParameters();
+		if (params.usegpmf)
+			DumpCalibration(&calmodel);
+	}
 
 	ntable = params.outheight * params.outwidth * params.antialias * params.antialias * 2;
 	lltable = malloc(ntable*sizeof(LLTABLE));
-	sprintf(tablename,"f_%d_%d_%d_%d.data",whichtemplate,params.outwidth,params.outheight,params.antialias);
 
-	if ((fptr = fopen(tablename,"r")) != NULL) {
-		if (params.debug)
-			fprintf(stderr,"%s() - Reading lookup table\n",argv[0]);
-		if ((nt = fread(lltable,sizeof(LLTABLE),ntable,fptr)) != ntable) {
-			fprintf(stderr,"%s() - Failed to read lookup table \"%s\" (%d != %d)\n",argv[0],tablename,nt,ntable);
-		}
-		fclose(fptr);
-	}
-
-	dx = params.antialias * params.outwidth;
-	dy = params.antialias * params.outheight;
-
-	if (nt != ntable) {
-		itable = 0;
-
-		for (j=0;j<params.outheight;j++) {
-			latitude0 = PI * j / (double)params.outheight - PID2; // -pi/2 ... pi/2
-			for (i=0;i<params.outwidth;i++) {
-				longitude0 = TWOPI * i / (double)params.outwidth - PI; // -pi ... pi
-				for (ai=0;ai<params.antialias;ai++) {
-					longitude = longitude0 + ai * TWOPI / dx;
-					for (aj=0;aj<params.antialias;aj++) {
-						latitude = latitude0 + aj * M_PI / dy;
-						for (n=0;n<2;n++) {
-							if(FindFishPixelBatch(n,latitude,longitude,&(lltable[itable].uv), width, height)) {
-								itable++;
-							}
-						}
-					} // aj
-				} // ai
-				lltable[itable].uv.index = -1;
-				itable++;
-			} // i
-		} // j
-
-		fptr = fopen(tablename,"w");
-		fwrite(lltable,ntable,sizeof(LLTABLE),fptr);
-		fclose(fptr);
-
-	}
+	PrepareLookupTable(argv[0],ntable,width,height);
 
 	for (nframe=nstart;nframe<=nstop;nframe++) {
 
@@ -340,11 +379,25 @@ int startDirectoryExtraction(int argc, char **argv, char *front, char *back, cha
 			}
 		}
 		
+		// Factory calibration of this pair, recompute the table if it changed
+		if (params.usegpmf && nframe != nstart) {
+			if (!LoadCalibration(fisheye[0].fname,fisheye[1].fname,width,height,&newcal)) {
+				fprintf(stderr,"Skipping \"%s\", \"%s\"\n",fisheye[0].fname,fisheye[1].fname);
+				continue;
+			}
+			if (memcmp(newcal.lens,calmodel.lens,sizeof(calmodel.lens)) != 0 ||
+				memcmp(newcal.rot,calmodel.rot,sizeof(calmodel.rot)) != 0) {
+				if (params.debug)
+					fprintf(stderr,"%s() - New calibration for \"%s\", recomputing lookup table\n",argv[0],fisheye[0].fname);
+				calmodel = newcal;
+				PrepareLookupTable(argv[0],ntable,width,height);
+			}
+		}
+
 		itable = 0;
 		Erase_Bitmap(spherical,params.outwidth,params.outheight,black);
 
 		for (j=0;j<params.outheight;j++) {
-			latitude0 = PI * j / (double)params.outheight - PID2; // -pi/2 ... pi/2
 			for (i=0;i<params.outwidth;i++) {
 				longitude0 = TWOPI * i / (double)params.outwidth - PI; // -pi ... pi
 
@@ -570,11 +623,6 @@ int main(int argc,char **argv)
 	}
 	if (params.usegpmf && !haveparamfile && params.debug)
 		fprintf(stderr,"No parameter file given, using the factory calibration only\n");
-
-	if (params.usegpmf && sdir == 1) {
-		fprintf(stderr,"Option -c is not yet supported in directory mode (-x)\n");
-		exit(-1);
-	}
 
     if(sdir == 1){
         startDirectoryExtraction(argc, argv, front, back, outfilename, nstart, nstop);
@@ -1815,4 +1863,24 @@ void DumpCalibration(CALMODEL *cal)
 	fprintf(stderr,"   front -> back rotation:\n");
 	for (i=0;i<3;i++)
 		fprintf(stderr,"      %+.9f %+.9f %+.9f\n",cal->rot[i][0],cal->rot[i][1],cal->rot[i][2]);
+}
+
+/*
+	Short signature of a calibration, used to name the cached lookup table in directory mode
+*/
+unsigned int CalibrationHash(CALMODEL *cal)
+{
+	unsigned int hash = 2166136261u;
+	unsigned char *p;
+	int i,l;
+
+	for (l=0;l<2;l++) {
+		p = (unsigned char *)&cal->lens[l];
+		for (i=0;i<sizeof(CALLENS);i++)
+			hash = (hash ^ p[i]) * 16777619u;
+	}
+	p = (unsigned char *)cal->rot;
+	for (i=0;i<sizeof(cal->rot);i++)
+		hash = (hash ^ p[i]) * 16777619u;
+	return(hash);
 }

@@ -123,6 +123,8 @@ XYZ RotateZ(XYZ,double);
 int CheckTemplate(char *,int);
 int CheckFrames(char *,char *,int *,int *);
 void MakeRemap(void);
+void PrepareLookupTable(char *,int,int,int);
 int LoadCalibration(char *,char *,int,int,CALMODEL *);
 int CalibratedFishPixel(int,double,double,int *,int *);
 void DumpCalibration(CALMODEL *);
+unsigned int CalibrationHash(CALMODEL *);
