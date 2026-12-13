@@ -92,6 +92,25 @@ Options:
 * `-o` flag outputs the final image.
 * `-d`: debug mode
 * `-r`: create remap filters for ffmpeg ([see this post for more on how these are used](https://www.trekview.org/blog/2022/using-ffmpeg-process-gopro-fusion-fisheye/))
+* `-c`: use the factory calibration stored by the camera in the photos (GPMF metadata) instead of the lens values of the parameter file; `PARAM.txt` then becomes optional (see below)
+
+### Factory calibration (`-c`)
+
+Every original GoPro Fusion photo (both the `GF` front and the `GB` back file) carries the factory calibration of *that* camera in its GoPro metadata (GPMF, JPEG APP6 `GoPro` segment): a lens polynomial and optical centre for each lens, and the exact rotation between the two lenses. With `-c`, fusion2sphere reads it and uses it instead of the generic linear model (`RADIUS`/`CENTER`/`FOV`) and the plain 180° turn of the back lens. Seams align much better, typically 0.3–0.4° instead of 0.6–2° median misalignment on our test photos, because each camera's lenses differ slightly from the generic parameter files.
+
+```shell
+$ fusion2sphere -c -b 5 -w 5760 -f testframes/18mp/single/FR/GF075169.JPG testframes/18mp/single/BK/GB075169.JPG -o testframes/18mp/single/STITCHED/G075169.jpg
+```
+
+* The parameter file is optional. If one is given it is still read, but its lens values (`RADIUS`, `CENTER`, `FOV`, `ROTATE*`, `HFLIP`, `VFLIP`) are not used.
+* Model: a ray at angle θ (radians) from the optical axis lands at radius `r(θ) = p0·θ + p1·θ² + p2·θ³ + p3·θ⁴` pixels (`POLY`) from the optical centre `(width/2, height/2 − CTRY)` (top-left origin). The back lens is placed with the full rotation given by `ANGX`, `ANGY`, `ANGZ` (`Geometry Calibrations`). The distance between the two lenses (`SHFX/Y/Z`, about 37 mm) is ignored, as in the rest of fusion2sphere: objects are assumed far away, so very close objects still show some parallax at the seam. `CTRX` is not used.
+* The geometry and front lens are read from the front photo and the back lens from the back photo (the camera writes the same block, with both lenses, in both files; if one file has no metadata the other is used). A warning is printed if the two files hold different calibrations.
+* Directory mode (`-x`/`-g`/`-h`): the calibration is read for every pair. The lookup table is only recomputed when the calibration changes (e.g. photos from two cameras in the same folder); it is cached as `f_gpmf<signature>_....data` in the current directory, separately from the tables of the parameter-file mode.
+* `-r` writes the ffmpeg remap `.pgm` files with the same model.
+* `-e` (optimisation) cannot be combined with `-c`.
+* The calibration is only present in the original photos. Frames extracted from videos with ffmpeg, or images re-saved by other software, do not have it: fusion2sphere stops with an error message, use the parameter files for them. (Whether the Fusion video files carry the same calibration has not been tested.)
+* Without `-c`, the behaviour and the output are unchanged.
+* `make gpmfdump` builds a small tool that prints the calibration found in photos: `./gpmfdump GF075169.JPG GB075169.JPG`.
 
 #### Examples (MacOS)
 
