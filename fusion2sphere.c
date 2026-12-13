@@ -17,11 +17,15 @@
    May 2020: Added transformations that are applied to final equirectangular
    Feb 2022: Added batch support
    Feb 2022: Add remap filters for ffmpeg, just the fish2sphere part. See documentation for blending
+   Dec 2026: Option -c, use the GoPro Fusion factory calibration stored as GPMF metadata in the
+             photos: polynomial lens model per lens
 */
 
 FISHEYE fisheye[2];           // Input fisheye
 PARAMS params;                // General parameters
 BITMAP4 *spherical = NULL;    // Output image
+CALMODEL calmodel;            // Factory calibration model, option -c
+int haveparamfile = FALSE;    // Last argument is a parameter file (only optional with -c)
 
 // These are known frame templates
 // The appropriate one to use will be auto detected, error is none match
@@ -552,13 +556,51 @@ int main(int argc,char **argv)
       } else if (strcmp(argv[i],"-h") == 0) {
 		i++;
 		nstop = atoi(argv[i]);
+	  } else if (strcmp(argv[i],"-c") == 0) {
+		params.usegpmf = TRUE;
+	  } else if (i == argc-1 && argv[i][0] != '-') {
+		haveparamfile = TRUE; // Trailing argument not consumed by an option
 	  }
+	}
+
+	// The factory calibration replaces the lens model, the optimiser has nothing to vary
+	if (params.usegpmf && noptiterations > 1) {
+		fprintf(stderr,"Option -e (optimisation) cannot be combined with -c (factory calibration)\n");
+		exit(-1);
+	}
+	if (params.usegpmf && !haveparamfile && params.debug)
+		fprintf(stderr,"No parameter file given, using the factory calibration only\n");
+
+	if (params.usegpmf && sdir == 1) {
+		fprintf(stderr,"Option -c is not yet supported in directory mode (-x)\n");
+		exit(-1);
 	}
 
     if(sdir == 1){
         startDirectoryExtraction(argc, argv, front, back, outfilename, nstart, nstop);
         exit(0);
     }
+
+	if (params.usegpmf) {
+		// Parameter file optional, its lens values are not used
+		if (haveparamfile && !ReadParameters(argv[argc-1])) {
+			fprintf(stderr,"Failed to read parameter file \"%s\"\n",argv[argc-1]);
+			exit(-1);
+		}
+		if (fisheye[0].image == NULL || fisheye[1].image == NULL) {
+			fprintf(stderr,"Option -c needs the two photos, given with -f front back (or -x for directories)\n");
+			exit(-1);
+		}
+		if (fisheye[0].width != fisheye[1].width || fisheye[0].height != fisheye[1].height) {
+			fprintf(stderr,"Front and back images differ in size\n");
+			exit(-1);
+		}
+		if (!LoadCalibration(fisheye[0].fname,fisheye[1].fname,fisheye[0].width,fisheye[0].height,&calmodel))
+			exit(-1);
+		FisheyeDefaults(&fisheye[0]);
+		FisheyeDefaults(&fisheye[1]);
+		// No HFLIP/VFLIP: the calibration describes the images as recorded
+	} else {
 
    // Read parameter file name
    if (!ReadParameters(argv[argc-1])) {
@@ -571,6 +613,7 @@ int main(int argc,char **argv)
 	FisheyeDefaults(&fisheye[1]);
 	FlipFisheye(fisheye[0]);
 	FlipFisheye(fisheye[1]);
+	}
 
    // Create output spherical (equirectangular) image
    spherical = Create_Bitmap(params.outwidth,params.outheight);
@@ -588,8 +631,11 @@ int main(int argc,char **argv)
 		centery[j] = fisheye[j].centery;
 	}
 
-	if (params.debug)
+	if (params.debug) {
 		DumpParameters();
+		if (params.usegpmf)
+			DumpCalibration(&calmodel);
+	}
 
 	// Optimisation loop, otherwise just do once if noptiterations=1
 	for (nopt=0;nopt<noptiterations;nopt++) {
@@ -787,6 +833,7 @@ int main(int argc,char **argv)
 void GiveUsage(char *s)
 {
    fprintf(stderr,"Usage: %s [options] parameterfile\n",s);
+   fprintf(stderr,"       %s -c [options] -f front.jpg back.jpg [parameterfile]\n",s);
    fprintf(stderr,"Options\n");
    fprintf(stderr,"   -w n      sets the output image size, default: %d\n",params.outwidth);
    fprintf(stderr,"   -a n      sets antialiasing level, default: %d\n",params.antialias);
@@ -801,6 +848,8 @@ void GiveUsage(char *s)
 	fprintf(stderr,"   -m n      specify blend mid angle, default: %g\n",RTOD*2*params.blendmid);
 	fprintf(stderr,"   -d        debug mode, default: off\n");
 	fprintf(stderr,"   -r        create remap filters for ffmpeg, default: off\n");
+	fprintf(stderr,"   -c        use the GoPro Fusion factory calibration stored in the photos (GPMF),\n");
+	fprintf(stderr,"             the parameter file then becomes optional, default: off\n");
    exit(-1);
 }
 
@@ -878,6 +927,19 @@ int FindFishPixel(int n,double latitude,double longitude,int *u,int *v,COLOUR *r
    if (n == 1) {
       if (longitude > -params.blendmid + params.blendwidth && longitude < params.blendmid - params.blendwidth)
          return(FALSE); 
+   }
+
+   // Factory calibration model (-c), replaces the linear model and the 180 degree turn
+   if (params.usegpmf) {
+      if (!CalibratedFishPixel(n,latitude,longitude,u,v))
+         return(FALSE);
+      if (*u >= fisheye[n].width || *v >= fisheye[n].height)
+         return(FALSE);
+      index = (*v) * fisheye[n].width + (*u);
+      rgb->r = fisheye[n].image[index].r;
+      rgb->g = fisheye[n].image[index].g;
+      rgb->b = fisheye[n].image[index].b;
+      return(TRUE);
    }
 
    // Turn by 180 degrees for the second fisheye
@@ -1012,6 +1074,7 @@ int ReadParameters(char *s)
 				params.fileformat = JPG;
 			else
 				params.fileformat = TGA;
+	params.usegpmf = FALSE;
          if ((fimg = fopen(fname,"rb")) == NULL) {
             fprintf(stderr,"   Failed to open image file \"%s\"\n",fname);
             return(FALSE);
@@ -1332,6 +1395,7 @@ void InitParams(void)
 	params.deltatheta = 5*DTOR;       // Variation of rotations
 
 	params.fileformat = TGA;
+	params.usegpmf = FALSE;
 
 	// Random number seed
    time(&secs);
@@ -1566,4 +1630,173 @@ int CheckFrames(char *fname1,char *fname2,int *width,int *height)
 	*height = h1;
 
 	return(n);
+}
+
+/************ GoPro Fusion factory calibration (option -c) ************/
+
+/*
+	Build the projection model from the GPMF calibration of the two photos.
+	Geometry and front lens are taken from the front photo, the back lens from
+	the back photo (the Fusion writes the same block, with both lenses, in both
+	files; a missing value is taken from the other file).
+
+	Frames
+	  fusion2sphere : x right, y forward (front optical axis), z up
+	  lens frame    : x image right, y image down, z optical axis
+	  front lens    : (x,y,z)_lens = (x, -z, y)_fusion2sphere
+	  back lens     : d_back = M d_front, M = diag(-1,1,-1): 180 degree turn about the
+	                  vertical, as in the parameter file mode
+	  pixels        : r(t) = p0 t + p1 t^2 + p2 t^3 + p3 t^4, centre (w/2, h/2 - CTRY),
+	                  top-left origin, pixel centres at integer coordinates.
+	The lens separation (SHFX/Y/Z) is ignored: objects are assumed at infinity.
+*/
+int LoadCalibration(char *front,char *back,int width,int height,CALMODEL *cal)
+{
+	GPMF_CALIBRATION cf,cb,*src;
+	char errf[512],errb[512];
+	int okf,okb,k,l;
+	double m,dm;
+
+	memset(cal,0,sizeof(CALMODEL));
+	okf = GPMF_ReadCalibration(front,&cf,errf,sizeof(errf));
+	okb = GPMF_ReadCalibration(back,&cb,errb,sizeof(errb));
+	if (!okf && !okb) {
+		fprintf(stderr,"Factory calibration (-c): %s\n",errf);
+		fprintf(stderr,"Factory calibration (-c): %s\n",errb);
+		return(FALSE);
+	}
+	if (!okf) memset(&cf,0,sizeof(cf));
+	if (!okb) memset(&cb,0,sizeof(cb));
+
+	// Assemble: geometry and front lens preferably from the front photo, back lens from the back photo
+	src = cf.foundgeometry ? &cf : &cb;
+	cal->gpmf = *src;
+	cal->gpmf.lens[0] = cf.lens[0].found ? cf.lens[0] : cb.lens[0];
+	cal->gpmf.lens[1] = cb.lens[1].found ? cb.lens[1] : cf.lens[1];
+	for (l=0;l<2;l++) {
+		if (!cal->gpmf.lens[l].found) {
+			fprintf(stderr,"Factory calibration (-c): no \"%s\" (POLY/CTRY) in \"%s\" or \"%s\"\n",
+				l == 0 ? "Front Lens" : "Back Lens",front,back);
+			return(FALSE);
+		}
+	}
+
+	// Both files should carry the same calibration
+	if (okf && okb && cf.foundgeometry && cb.foundgeometry && cf.lens[0].found && cf.lens[1].found
+		&& cb.lens[0].found && cb.lens[1].found) {
+		if (memcmp(cf.ang,cb.ang,sizeof(cf.ang)) != 0 || memcmp(cf.lens,cb.lens,sizeof(cf.lens)) != 0)
+			fprintf(stderr,"Warning: the calibrations of \"%s\" and \"%s\" differ (photos from two cameras?), "
+				"using the front photo for the geometry and front lens, the back photo for the back lens\n",front,back);
+	}
+
+	// Image size
+	if (cal->gpmf.capw > 0 && cal->gpmf.caph > 0 && (cal->gpmf.capw != width || cal->gpmf.caph != height)) {
+		fprintf(stderr,"Factory calibration (-c): calibration is for %d x %d images, \"%s\" is %d x %d\n",
+			cal->gpmf.capw,cal->gpmf.caph,front,width,height);
+		return(FALSE);
+	}
+	cal->width = width;
+	cal->height = height;
+
+	// Lenses
+	for (l=0;l<2;l++) {
+		for (k=0;k<4;k++)
+			cal->lens[l].poly[k] = cal->gpmf.lens[l].poly[k];
+		cal->lens[l].cx = width / 2.0;
+		cal->lens[l].cy = height / 2.0 - cal->gpmf.lens[l].ctry;
+		// Map angles up to 110 degrees, or less if the polynomial stops increasing
+		cal->lens[l].thetamax = 110 * DTOR;
+		for (m=0;m<=110*DTOR;m+=0.0001) {
+			dm = cal->lens[l].poly[0] + 2*cal->lens[l].poly[1]*m + 3*cal->lens[l].poly[2]*m*m + 4*cal->lens[l].poly[3]*m*m*m;
+			if (dm <= 0) {
+				cal->lens[l].thetamax = m;
+				break;
+			}
+		}
+	}
+
+	// Back lens: 180 degree turn about the vertical (lens frame y axis)
+	memset(cal->rot,0,sizeof(cal->rot));
+	cal->rot[0][0] = -1;
+	cal->rot[1][1] =  1;
+	cal->rot[2][2] = -1;
+
+	cal->active = TRUE;
+	return(TRUE);
+}
+
+/*
+	Factory calibration version of the fisheye lookup.
+	longitude/latitude as in FindFishPixel() (no 180 degree turn applied).
+	Returns the pixel in the image buffer convention of fusion2sphere (origin bottom left).
+*/
+int CalibratedFishPixel(int n,double latitude,double longitude,int *u,int *v)
+{
+	double px,py,pz,d[3],e[3],h,theta,r,x,y,t;
+	CALLENS *lens = &calmodel.lens[n];
+	int iu,iv;
+
+	*u = -1;
+	*v = -1;
+
+	// Ray in the fusion2sphere frame
+	px = cos(latitude) * sin(longitude);
+	py = cos(latitude) * cos(longitude);
+	pz = sin(latitude);
+
+	// Front lens frame: x right, y down, z optical axis
+	d[0] = px;
+	d[1] = -pz;
+	d[2] = py;
+	if (n == 1) {
+		e[0] = calmodel.rot[0][0]*d[0] + calmodel.rot[0][1]*d[1] + calmodel.rot[0][2]*d[2];
+		e[1] = calmodel.rot[1][0]*d[0] + calmodel.rot[1][1]*d[1] + calmodel.rot[1][2]*d[2];
+		e[2] = calmodel.rot[2][0]*d[0] + calmodel.rot[2][1]*d[1] + calmodel.rot[2][2]*d[2];
+	} else {
+		e[0] = d[0]; e[1] = d[1]; e[2] = d[2];
+	}
+
+	h = sqrt(e[0]*e[0] + e[1]*e[1]);
+	theta = atan2(h,e[2]);
+	if (theta > lens->thetamax)
+		return(FALSE);
+	t = theta;
+	r = t * (lens->poly[0] + t * (lens->poly[1] + t * (lens->poly[2] + t * lens->poly[3])));
+	if (h > 0) {
+		x = lens->cx + r * e[0] / h;
+		y = lens->cy + r * e[1] / h;
+	} else {
+		x = lens->cx;
+		y = lens->cy;
+	}
+
+	// Nearest pixel, top-left origin
+	iu = (int)floor(x + 0.5);
+	iv = (int)floor(y + 0.5);
+	if (iu < 0 || iu >= calmodel.width || iv < 0 || iv >= calmodel.height)
+		return(FALSE);
+
+	*u = iu;
+	*v = calmodel.height - 1 - iv; // Image buffers are stored bottom up
+	return(TRUE);
+}
+
+void DumpCalibration(CALMODEL *cal)
+{
+	int l,i;
+
+	fprintf(stderr,"FACTORY CALIBRATION (GPMF)\n");
+	fprintf(stderr,"   ANGX ANGY ANGZ: %.6f %.6f %.6f degrees (not used yet)\n",cal->gpmf.ang[0],cal->gpmf.ang[1],cal->gpmf.ang[2]);
+	fprintf(stderr,"   SHFX SHFY SHFZ: %.3f %.3f %.3f mm (not used)\n",cal->gpmf.shf[0],cal->gpmf.shf[1],cal->gpmf.shf[2]);
+	fprintf(stderr,"   CAPW CAPH: %d %d, CALW CALH: %d %d\n",cal->gpmf.capw,cal->gpmf.caph,cal->gpmf.calw,cal->gpmf.calh);
+	for (l=0;l<2;l++) {
+		fprintf(stderr,"   %s: POLY %.6f %.6f %.6f %.6f CTRX %.3f (not used) CTRY %.3f\n",l == 0 ? "Front Lens" : "Back Lens",
+			cal->lens[l].poly[0],cal->lens[l].poly[1],cal->lens[l].poly[2],cal->lens[l].poly[3],
+			cal->gpmf.lens[l].ctrx,cal->gpmf.lens[l].ctry);
+		fprintf(stderr,"      centre (top-left origin): %.3f %.3f, max angle %.2f degrees\n",
+			cal->lens[l].cx,cal->lens[l].cy,cal->lens[l].thetamax*RTOD);
+	}
+	fprintf(stderr,"   front -> back rotation:\n");
+	for (i=0;i<3;i++)
+		fprintf(stderr,"      %+.9f %+.9f %+.9f\n",cal->rot[i][0],cal->rot[i][1],cal->rot[i][2]);
 }

@@ -6,6 +6,7 @@
 #include <sys/time.h>
 #include "bitmaplib.h"
 #include "jpeglib.h"
+#include "gpmf.h"
 
 #define ABS(x) (x < 0 ? -(x) : (x))
 #define SIGN(x) (x < 0 ? (-1) : 1)
@@ -66,7 +67,24 @@ typedef struct {
 	double deltafov;           // Variation of fov
 	int deltacenter;           // Variation of fisheye center coordinates
 	double deltatheta;         // Variation of rotations
+
+	int usegpmf;               // Use the factory calibration stored (GPMF) in the photos, option -c
 } PARAMS;
+
+// Lens model built from the GoPro Fusion factory calibration (option -c)
+typedef struct {
+	double poly[4];            // r(theta) = p0 t + p1 t^2 + p2 t^3 + p3 t^4, pixels
+	double cx,cy;              // optical centre, top-left origin, y down, pixel centres at integers
+	double thetamax;           // largest angle from the optical axis that is mapped
+} CALLENS;
+
+typedef struct {
+	int active;
+	int width,height;          // fisheye image size the calibration applies to
+	CALLENS lens[2];           // 0 front, 1 back
+	double rot[3][3];          // front lens frame -> back lens frame
+	GPMF_CALIBRATION gpmf;     // raw values, as read
+} CALMODEL;
 
 
 typedef struct {
@@ -105,3 +123,6 @@ XYZ RotateZ(XYZ,double);
 int CheckTemplate(char *,int);
 int CheckFrames(char *,char *,int *,int *);
 void MakeRemap(void);
+int LoadCalibration(char *,char *,int,int,CALMODEL *);
+int CalibratedFishPixel(int,double,double,int *,int *);
+void DumpCalibration(CALMODEL *);
