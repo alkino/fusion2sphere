@@ -18,7 +18,7 @@
    Feb 2022: Added batch support
    Feb 2022: Add remap filters for ffmpeg, just the fish2sphere part. See documentation for blending
    Dec 2026: Option -c, use the GoPro Fusion factory calibration stored as GPMF metadata in the
-             photos: polynomial lens model per lens
+             photos: polynomial lens model per lens and full back-to-front rotation matrix
 */
 
 FISHEYE fisheye[2];           // Input fisheye
@@ -1644,8 +1644,9 @@ int CheckFrames(char *fname1,char *fname2,int *width,int *height)
 	  fusion2sphere : x right, y forward (front optical axis), z up
 	  lens frame    : x image right, y image down, z optical axis
 	  front lens    : (x,y,z)_lens = (x, -z, y)_fusion2sphere
-	  back lens     : d_back = M d_front, M = diag(-1,1,-1): 180 degree turn about the
-	                  vertical, as in the parameter file mode
+	  back lens     : d_back = M d_front, M = Rz(ANGZ) Ry(ANGY) Rx(-ANGX)
+	                  (scipy Rotation.from_euler('xyz',[-ANGX,ANGY,ANGZ],degrees=True),
+	                  whose inverse maps the back lens directions into the front frame)
 	  pixels        : r(t) = p0 t + p1 t^2 + p2 t^3 + p3 t^4, centre (w/2, h/2 - CTRY),
 	                  top-left origin, pixel centres at integer coordinates.
 	The lens separation (SHFX/Y/Z) is ignored: objects are assumed at infinity.
@@ -1654,8 +1655,8 @@ int LoadCalibration(char *front,char *back,int width,int height,CALMODEL *cal)
 {
 	GPMF_CALIBRATION cf,cb,*src;
 	char errf[512],errb[512];
-	int okf,okb,k,l;
-	double m,dm;
+	int okf,okb,i,j,k,l;
+	double a,b,c,m,dm,rx[3][3],ry[3][3],rz[3][3],tmp[3][3];
 
 	memset(cal,0,sizeof(CALMODEL));
 	okf = GPMF_ReadCalibration(front,&cf,errf,sizeof(errf));
@@ -1670,6 +1671,10 @@ int LoadCalibration(char *front,char *back,int width,int height,CALMODEL *cal)
 
 	// Assemble: geometry and front lens preferably from the front photo, back lens from the back photo
 	src = cf.foundgeometry ? &cf : &cb;
+	if (!src->foundgeometry) {
+		fprintf(stderr,"Factory calibration (-c): no \"Geometry Calibrations\" (ANGX/ANGY/ANGZ) in \"%s\" or \"%s\"\n",front,back);
+		return(FALSE);
+	}
 	cal->gpmf = *src;
 	cal->gpmf.lens[0] = cf.lens[0].found ? cf.lens[0] : cb.lens[0];
 	cal->gpmf.lens[1] = cb.lens[1].found ? cb.lens[1] : cf.lens[1];
@@ -1715,11 +1720,22 @@ int LoadCalibration(char *front,char *back,int width,int height,CALMODEL *cal)
 		}
 	}
 
-	// Back lens: 180 degree turn about the vertical (lens frame y axis)
-	memset(cal->rot,0,sizeof(cal->rot));
-	cal->rot[0][0] = -1;
-	cal->rot[1][1] =  1;
-	cal->rot[2][2] = -1;
+	// Rotation front -> back lens frame, M = Rz(c) Ry(b) Rx(a)
+	a = -cal->gpmf.ang[0] * DTOR;
+	b =  cal->gpmf.ang[1] * DTOR;
+	c =  cal->gpmf.ang[2] * DTOR;
+	memset(rx,0,sizeof(rx)); memset(ry,0,sizeof(ry)); memset(rz,0,sizeof(rz));
+	rx[0][0] = 1;      rx[1][1] = cos(a); rx[1][2] = -sin(a); rx[2][1] = sin(a); rx[2][2] = cos(a);
+	ry[1][1] = 1;      ry[0][0] = cos(b); ry[0][2] =  sin(b); ry[2][0] = -sin(b); ry[2][2] = cos(b);
+	rz[2][2] = 1;      rz[0][0] = cos(c); rz[0][1] = -sin(c); rz[1][0] = sin(c); rz[1][1] = cos(c);
+	for (i=0;i<3;i++)
+		for (j=0;j<3;j++)
+			for (tmp[i][j]=0,k=0;k<3;k++)
+				tmp[i][j] += ry[i][k] * rx[k][j];
+	for (i=0;i<3;i++)
+		for (j=0;j<3;j++)
+			for (cal->rot[i][j]=0,k=0;k<3;k++)
+				cal->rot[i][j] += rz[i][k] * tmp[k][j];
 
 	cal->active = TRUE;
 	return(TRUE);
@@ -1786,7 +1802,7 @@ void DumpCalibration(CALMODEL *cal)
 	int l,i;
 
 	fprintf(stderr,"FACTORY CALIBRATION (GPMF)\n");
-	fprintf(stderr,"   ANGX ANGY ANGZ: %.6f %.6f %.6f degrees (not used yet)\n",cal->gpmf.ang[0],cal->gpmf.ang[1],cal->gpmf.ang[2]);
+	fprintf(stderr,"   ANGX ANGY ANGZ: %.6f %.6f %.6f degrees\n",cal->gpmf.ang[0],cal->gpmf.ang[1],cal->gpmf.ang[2]);
 	fprintf(stderr,"   SHFX SHFY SHFZ: %.3f %.3f %.3f mm (not used)\n",cal->gpmf.shf[0],cal->gpmf.shf[1],cal->gpmf.shf[2]);
 	fprintf(stderr,"   CAPW CAPH: %d %d, CALW CALH: %d %d\n",cal->gpmf.capw,cal->gpmf.caph,cal->gpmf.calw,cal->gpmf.calh);
 	for (l=0;l<2;l++) {
