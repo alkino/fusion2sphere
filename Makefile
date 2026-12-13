@@ -17,5 +17,12 @@ fusion2sphere.o: fusion2sphere.c fusion2sphere.h
 bitmaplib.o: bitmaplib.c bitmaplib.h
 	$(CC) $(INCLUDES) $(CFLAGS) -c bitmaplib.c
 
+gpmf.o: gpmf.c gpmf.h
+	$(CC) $(INCLUDES) $(CFLAGS) -c gpmf.c
+
+# Debugging aid: print the factory calibration of Fusion photos
+gpmfdump: gpmfdump.c gpmf.o gpmf.h
+	$(CC) $(INCLUDES) $(CFLAGS) -o gpmfdump gpmfdump.c gpmf.o
+
 clean:
-	rm -rf core fusion2sphere $(OBJS)
+	rm -rf core fusion2sphere gpmfdump gpmf.o $(OBJS)
